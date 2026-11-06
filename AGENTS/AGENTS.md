@@ -1,7 +1,7 @@
 # Deadline Bot — AGENTS.md
 
 Single source of truth for humans and AI agents working on this repo.
-Last updated: 2026-11-05. If code and this file disagree, the code wins: fix this file.
+Last updated: 2026-11-06. If code and this file disagree, the code wins: fix this file.
 
 ---
 
@@ -18,8 +18,11 @@ Nickname: "mini Jarvis". It is also a public pet project for GitHub / portfolio,
    Every reminder has inline buttons: **Сдал ✅**, **Отложить на 3ч**, **До завтра**.
    If a task is not done, the bot keeps nagging ("душит") until the owner presses Сдал.
    Priority subjects: БИС (Basics of IS) and ФБИС (Fundamentals of Business for IS).
-2. **NetAcad tracker** (course: Cybersecurity Essentials; the owner is behind and needs pressure). Stage 2.
-   The owner sets "X topics in Y days"; the bot asks about progress daily. Anything not marked done becomes **debt** carried to the next days. Later: progress via screenshot.
+2. **NetAcad tracker** (course: Cybersecurity Essentials; the owner is behind and needs pressure). Stage 2, **done**.
+   - `/netgoal N ДД.ММ[.ГГГГ]` sets ONE goal (N modules by a date); `/mod n|a-b статус` sets module statuses **закрыл / прочёл / прошёлся** (only прочёл and закрыл count toward the plan); `/lab имя`, `/labdone id` track labs (no debt, only "left + pace"); `/net` shows the summary; `/netreset` wipes everything after a confirm button.
+   - The plan and the **debt are computed, never stored** (`service.ComputeNet`, formula in §8).
+   - Check-ins: 21:00 Asia/Almaty every day with buttons Закрыл / Прочёл / Прошёлся / Сегодня ничего; after the goal date also a 12:00 nag. A slot is open 3h, missed slots are skipped; everything done (all modules and labs) → silence.
+   - Later: progress via screenshot.
 3. **Parsing microservice** (stage 3): separate Go service that parses PDF / screenshots into text. Based on the owner's unfinished "file processing system" in Go.
 4. **Deploy** (stage 4): free hosting. The laptop cannot be a server.
 
@@ -110,16 +113,30 @@ Layers: **delivery (telegram) → service → repo**. A layer knows the layer be
 | `PORT` (exception to "4 env vars") | optional 5th env var, default `8080`, valid `1..65535`; parsed by `config.LoadPort()` (used by `config.Load()` and by `-healthcheck`) | hosting platforms inject `PORT`; health server and Docker HEALTHCHECK need it |
 | Health endpoint | `GET /healthz` (`internal/delivery/health`): 200 `ok` if DB ping succeeds within 2s, else 503 `db unavailable`; error details only in logs | liveness for Docker/hosting without leaking internals |
 | Docker image | build `golang:1.27.1-alpine`, runtime `gcr.io/distroless/static-debian13:nonroot`; no shell, so `bot -healthcheck` (reads only `PORT`, no `.env`, no secrets) is the HEALTHCHECK | small attack surface, static CGO-free binary |
+| NetAcad goal | one active goal, singleton row `net_goal` (`id = 1 CHECK`); a repeated `/netgoal` updates N and the end date but keeps `start_date`, marks and labs | debt stays honest and cannot be wiped by one command |
+| NetAcad old table | `netacad_goals` (00001, never used) dropped in 00004; its Down recreates it | it modelled "topics" with a stored `per_day`/`done_topics`; the new design computes debt |
+| NetAcad counting | only `прочёл` and `закрыл` count; `прошёлся` is stored but not counted | an honest "I only clicked through" status that does not hide a gap |
+| NetAcad setup day | modules counted on the day of the first `/netgoal` (or earlier) are `Base`, the starting point; the plan starts on `start_date + 1` | marking what is already done must not look like progress |
+| NetAcad targets | cumulative target at the end of plan day `j` = `Base + ceil((N−Base)·j/D)`; debt = `max(0, target(yesterday) − done)` | `ceil`: never lets a fraction slip; last day target is exactly N |
+| NetAcad labs | no debt; shown as "left of total" + pace; adding a lab needs a goal; no `/labdel`, no lab button; id via `BIGSERIAL` | labs appear over time, a debt would jump with every new lab |
+| NetAcad status words | закрыл/закрыт/closed; прочёл/прочел/прочитал/read; прошёлся/прошелся/прошёл/прошел/skim/skimmed (case-insensitive, ё=е); no one-letter forms; no reset to "not started" | «п» is ambiguous; downgrade to прошёлся covers mistakes |
+| NetAcad goal limits | `/netgoal`: 1..200 modules (`domain.MaxModules`), date only, not earlier than tomorrow, at most 366 days ahead | catches a typo in the year or the count |
+| NetAcad check-ins | `scheduler.Checkins` loop (own ticker, same errgroup): 21:00 daily (unless there is no goal or everything is done), 12:00 only after the goal date; a slot is open 3h (`checkinMaxLate`), missed slots are skipped; claimed in `net_checkins` (one row per local date + slot) with the 5-minute lease, built before claiming; shares the reminder `Notifier` and its rate limiter | no spam after downtime, no duplicates after a restart, at-least-once like reminders |
+| NetAcad "nothing today" | button «Сегодня ничего» writes nothing to the DB, only answers (and is offered in check-ins, not in `/net`) | it is an end-of-day confession, not data |
+| NetAcad reset | `/netreset` shows `nrst:<unix>` / `nrstx:<unix>` buttons; the confirm is valid for 10 minutes (`resetTTL`), then `❌ кнопка устарела …`; one transaction deletes labs, modules and goal; `net_checkins` is kept | stateless: an old button cannot wipe a goal created later |
+| NetAcad dates | goal and check-in dates are `DATE` (Almaty calendar days); in Go a `time.Time` at 00:00 UTC, never `.In(loc)` | exact day arithmetic, no DST questions; timestamps stay UTC |
 
 ---
 
-## 6. Current state (2026-11-05)
+## 6. Current state (2026-11-06)
 
 **Done (stage 1, v1):** config (+`LoadPort`), JSON slog logger, domain; migrations embedded via `migrations.FS` and applied at startup (`postgres.Migrate`, goose + advisory lock); repository (tasks + reminders, `ClaimDue` lease with `FOR UPDATE OF r SKIP LOCKED`) with pgxmock unit tests and an integration test; service (`PlanReminders` with d2/d1/dday + up to 6 nags, task service with add/list/done/snooze/snooze-until-tomorrow); Telegram delivery (`/start`, `/help`, `/add`, `/list`, `/done`, `/snooze`, inline buttons, owner-only filter, rate-limited notifier, one log line per command/callback); scheduler (ticker + worker pool, at-least-once, graceful shutdown); wiring in `main` with `errgroup`; `GET /healthz` + `bot -healthcheck`; distroless Dockerfile; docker-compose (`db`, `bot` under profile `app`); GitHub Actions CI; README (English, CI badge).
 
 **Done (Teams import, branch `feat/import-from-teams`):** `ParseImport` (Russian Teams format, validation: future date within a year, real date/time, length limits), drafts with «Добавить ✅ / Отмена» (`imp:<draft>`, `impx:<draft>`), duplicate warning against active tasks, `draft_id` in logs; PDF attachment via `tasks.file_id` (migration 00003), «📎 Задание» reminder button (`file:<id>`, keeps the reminder buttons), 📎 in `/list`; `GetTask` in service and `telegram.TaskService`; `SendDocument` in the `sender` interface.
 
-**Not done:** README screenshot (placeholder comment; owner adds `docs/screenshot.png`), LICENSE (owner to choose), deploy (stage 4), NetAcad tracker (stage 2; only the `netacad_goals` table exists), Teams e-mail import over IMAP (next import step), parsing microservice (stage 3).
+**Done (stage 2, NetAcad tracker; commits bd39b42, 9c134e8, 59fd4f1, 22d820b, 981b902):** migration 00004 (`net_goal`, `net_modules`, `net_labs`, `net_checkins`; `netacad_goals` dropped); repo (`netacad.go`, `checkins.go`: goal upsert that keeps the start day, `SetModules` with `done_at` rules, labs, `ResetNet`, `ClaimCheckin`/`MarkCheckinSent`); service (`ComputeNet` pure plan/debt math, `service.Net` use cases, `BuildCheckin`); Telegram (`/netgoal`, `/mod`, `/lab`, `/labdone`, `/net`, `/netreset`, status buttons `net:<module>:closed|read|skim|none`, reset buttons `nrst:<unix>` / `nrstx:<unix>`, summary and check-in texts); scheduler `Checkins` loop; config `NetNoonHour=12`, `NetEveningHour=21`; wiring in `main`.
+
+**Not done:** README screenshot (placeholder comment; owner adds `docs/screenshot.png`), LICENSE (owner to choose), deploy (stage 4), NetAcad progress from a screenshot, Teams e-mail import over IMAP (next import step), parsing microservice (stage 3).
 
 ### Structure
 ```
@@ -131,18 +148,20 @@ deadline-bot/
 │   ├── config/              config.go, config_test.go
 │   ├── delivery/
 │   │   ├── health/          health.go, check.go, health_test.go, check_test.go
-│   │   └── telegram/        bot.go, notifier.go, parse.go, import.go, drafts.go,
-│   │                        bot_test.go, log_test.go, notifier_test.go, parse_test.go, import_test.go
-│   ├── domain/              errors.go, reminder.go, task.go
+│   │   └── telegram/        bot.go, notifier.go, parse.go, import.go, drafts.go, netacad.go, netparse.go,
+│   │                        bot_test.go, log_test.go, notifier_test.go, parse_test.go, import_test.go,
+│   │                        netacad_test.go, netnotify_test.go, netparse_test.go, networding_test.go
+│   ├── domain/              errors.go, reminder.go, task.go, netacad.go
 │   ├── logger/              slogger.go
 │   ├── repository/postgres/
-│   │     migrate.go, pool.go, repo.go, tasks.go, reminders.go,
-│   │     *_test.go, repo_integration_test.go (tag: integration)
-│   ├── scheduler/           scheduler.go, scheduler_test.go, iface_check_test.go
-│   └── service/             planner.go, tasks.go, planner_test.go, tasks_test.go
-├── migrations/              00001_init.sql, 00002_claim.sql, 00003_task_file.sql, embed.go
+│   │     migrate.go, pool.go, repo.go, tasks.go, reminders.go, netacad.go, checkins.go,
+│   │     *_test.go, repo_integration_test.go, netacad_integration_test.go (tag: integration)
+│   ├── scheduler/           scheduler.go, checkins.go, scheduler_test.go, checkins_test.go, iface_check_test.go
+│   └── service/             planner.go, tasks.go, netplan.go, netacad.go,
+│                            planner_test.go, tasks_test.go, netplan_test.go, netacad_test.go
+├── migrations/              00001_init.sql, 00002_claim.sql, 00003_task_file.sql, 00004_netacad.sql, embed.go
 ├── Dockerfile, .dockerignore, docker-compose.yaml
-├── Makefile, go.mod, go.sum, .env.example, .gitignore
+├── Makefile, go.mod, go.sum, .env.example, .gitattributes, .gitignore
 └── README.md
 ```
 
@@ -153,7 +172,7 @@ deadline-bot/
 Required env: `TELEGRAM_BOT_TOKEN`, `OWNER_CHAT_ID` (int64), `DATABASE_URL`.
 Optional: `LOG_LEVEL` (default `info`), `PORT` (default `8080`, `1..65535`; HTTP port of `/healthz` — the only exception to the 4-var rule, see decision log).
 `bot -healthcheck` reads only `PORT` (no `.env`, no secrets), GETs `http://127.0.0.1:$PORT/healthz`, exits 0 on 200 and 1 otherwise.
-Constants in `config`: timezone `Asia/Almaty`, `ReminderHour=12`, `Tick=1m`, `Workers=3`.
+Constants in `config`: timezone `Asia/Almaty`, `ReminderHour=12`, `Tick=1m`, `Workers=3`, `NetNoonHour=12`, `NetEveningHour=21` (NetAcad check-in hours). The check-in window (3h) is `checkinMaxLate` in `scheduler`; the reset-button TTL (10 min) is `resetTTL` in `delivery/telegram`.
 Import `_ "time/tzdata"` in `main` so `LoadLocation` works in minimal Docker images.
 
 ---
@@ -164,8 +183,20 @@ Import `_ "time/tzdata"` in `main` so `LoadLocation` works in minimal Docker ima
 
 `reminders`: `id BIGSERIAL PK, task_id BIGINT NOT NULL → tasks ON DELETE CASCADE, kind TEXT NOT NULL ('d2','d1','dday','nag','snooze'; set only from `domain.Kind*` constants, no CHECK constraint), remind_at TIMESTAMPTZ NOT NULL, claimed_at TIMESTAMPTZ NULL (00002), sent_at TIMESTAMPTZ NULL`. Partial index `reminders_due_idx (remind_at) WHERE sent_at IS NULL`.
 
-`netacad_goals` (created in 00001, unused until stage 2): `id, total_topics, per_day, done_topics, start_date, end_date, active`.
-NetAcad **debt is computed, not stored**: `debt = per_day × elapsed_days − done_topics`.
+`netacad_goals` (created in 00001, never used) is **dropped in 00004**; its Down recreates it so `goose down` stays reversible.
+
+NetAcad tables (00004):
+- `net_goal`: `id SMALLINT PK DEFAULT 1 CHECK (id = 1)` (singleton), `total_modules INT NOT NULL CHECK (>= 1)`, `start_date DATE NOT NULL` (day of the first `/netgoal`, never changed by updates), `end_date DATE NOT NULL` (last plan day, inclusive), `created_at`, `updated_at TIMESTAMPTZ`, `CHECK (end_date > start_date)`.
+- `net_modules`: `num INT PK CHECK (>= 1)`, `status TEXT NOT NULL` (`skimmed|read|closed`, from `domain.Module*`, no CHECK), `done_at TIMESTAMPTZ NULL` (first time it became read/closed, kept on read→closed, cleared on downgrade to skimmed), `updated_at`. No row = not started. Rows with `num > total_modules` are ignored by the math but kept.
+- `net_labs`: `id BIGSERIAL PK, name TEXT NOT NULL, created_at TIMESTAMPTZ, done_at TIMESTAMPTZ NULL`.
+- `net_checkins`: `(local_date DATE, slot TEXT) PK` (`noon|evening`), `claimed_at TIMESTAMPTZ NOT NULL`, `sent_at TIMESTAMPTZ NULL`. At most 2 rows per day, no cleanup; `/netreset` does not touch it.
+
+NetAcad **debt is computed, not stored** (`service.ComputeNet`). With `S = start_date`, `E = end_date`, `D = E − S`, `N = total_modules`, `Done` = modules 1..N with status read/closed, `Base` = those with `LocalDate(done_at) ≤ S`, `R = N − Base`, `target(j) = Base + ceil(R·j / D)` (j clamped to 0..D):
+- `TargetToday = target(T − S)`, `TargetYesterday = target(T − S − 1)`, `T` = today (Almaty date);
+- `Debt = max(0, TargetYesterday − Done)`; "plan for today" `LeftToday = max(0, TargetToday − Done)`;
+- after the deadline (`T > E`) both targets are `N`, so `Debt = LeftToday = N − Done`.
+Example (`N=28`, `S=06.11`, `E=15.12`, modules 1–5 closed on 06.11 → `Base=5`, `D=39`): with 6 done, on 20.11 `TargetToday=14`, `TargetYesterday=13`, `Debt=7`, `LeftToday=8`. After `/netgoal 28 31.12` (`D=55`) both targets are 11, so `Debt=5`.
+Dates in Go are `time.Time` at 00:00 UTC (what pgx returns for `DATE`); day differences are exact; never call `.In(loc)` on them.
 
 ---
 
@@ -186,11 +217,31 @@ NetAcad **debt is computed, not stored**: `debt = per_day × elapsed_days − do
 Delivery semantics are **at-least-once**: a worker that dies mid-send loses its lease after 5 minutes and the reminder is claimed again.
 Done tasks never reach `ClaimDue`, so their pending reminders need no cleanup.
 
+NetAcad methods (`service.NetRepo`, plus the check-in pair used by `scheduler.CheckinStore`):
+
+| Method | Contract |
+|---|---|
+| `GetNetGoal(ctx) (NetGoal, error)` | `ErrNotFound` if there is no goal |
+| `UpsertNetGoal(ctx, g, at) (NetGoal, error)` | insert, or update total and end only; `start_date` of an existing goal is kept |
+| `ListModules(ctx)` / `SetModules(ctx, from, to, st, at)` | `done_at` set for read/closed (an existing one is kept), NULL for skimmed |
+| `AddLab(ctx, name, at)` / `ListLabs(ctx)` / `MarkLabDone(ctx, id, at)` | `MarkLabDone`: `ErrNotFound` if absent **or already done**; error texts never contain lab names |
+| `ResetNet(ctx) error` | deletes labs, modules, goal in one transaction; `net_checkins` stays |
+| `ClaimCheckin(ctx, slot, now) (bool, error)` | atomic `INSERT … ON CONFLICT DO UPDATE … WHERE sent_at IS NULL AND claimed_at < now − 5m`; `false` = already sent or held by another worker |
+| `MarkCheckinSent(ctx, slot, at) error` | `ErrNotFound` if absent or already sent |
+
+`service.Net` returns `domain.ErrNoGoal` when a goal is needed and absent, and `domain.ModuleRangeError` (unwraps to `ErrInvalidInput`) when a module is above the goal total.
+
 ---
 
 ## 10. Specs for the next steps
 
-Steps 6–13 are implemented; their specs are kept as a design record.
+Steps 6–13 and N1–N4 are implemented; their specs are kept as a design record.
+
+### Steps N1–N4 — NetAcad (design record)
+- **N1** `feat(repo)`: migration 00004, `domain/netacad.go`, repo `netacad.go` + `checkins.go`, pgxmock and integration tests (the integration test skips if the NetAcad tables hold data).
+- **N2** `feat(service)`: `ComputeNet` (pure, table-tested), `service.Net` use cases, `BuildCheckin` (says "nothing to send" if no goal, everything done, noon while not overdue, or the slot date is not today).
+- **N3** `feat(telegram)`: commands, parsers (`netparse.go`), summary/check-in texts, status and reset buttons; one log line per command/callback with ids only, never lab names. A wording fix followed in 981b902.
+- **N4** `feat(scheduler)`: `Checkins` loop in the same errgroup: build, claim, send via the shared `Notifier`, mark sent; a slot is open 3h after 21:00 (and 12:00 once overdue).
 
 ### Step 6 — `internal/service/planner.go` (pure function)
 ```go
@@ -258,7 +309,7 @@ DoD: `/add`, `/list`, `/done` work locally; a test reminder with a deadline a fe
 
 ## 11. Roadmap
 
-- **Stage 2 — NetAcad:** `/netgoal X Y` (X topics over Y days, per_day = X/Y), daily check-in with buttons ("Всё прошёл" / number), debt carried over, firm nagging tone. Manual numbers first; screenshot input later.
+- **Stage 2 — NetAcad: DONE** (modules with statuses, labs, computed debt, 21:00 check-ins and 12:00 overdue nags). Left for later: progress from a screenshot; resetting a module / deleting a lab if it turns out to be needed.
 - **Next import step — Teams e-mail:** the owner forwards Teams notification e-mails from the university Outlook to Gmail; the bot reads Gmail over IMAP (app password), runs the same parser and sends the same draft. Dedup by `Message-ID`. Not started.
 - **Stage 3 — parser microservice:** separate service on hosting, worker pool over files; AI via API only if needed (free-tier limits — check current terms); regex/manual dates first.
 - **Stage 4 — deploy:** one Docker image + env. A candidate free setup discussed: always-free small VM + free serverless Postgres. Free-tier terms change: verify before relying on them. Long-polling bots need an always-on process; sleeping free tiers break them.
@@ -267,7 +318,8 @@ DoD: `/add`, `/list`, `/done` work locally; a test reminder with a deadline a fe
 
 ## 12. Testing strategy
 
-- Unit tests (stdlib + small fakes): config, planner, service, parsers (incl. `ParseImport` on real Teams texts), import/draft flow, scheduler.
+- Unit tests (stdlib + small fakes): config, planner, service, parsers (incl. `ParseImport` on real Teams texts), import/draft flow, scheduler, NetAcad (`ComputeNet` table tests, parsers, texts, check-in loop).
+- NetAcad integration test (`netacad_integration_test.go`) refuses to run (skips) if `net_goal`, `net_modules` or `net_labs` already hold rows.
 - `pgxmock/v5` tests only for cheap repo concerns: **error mapping** (`errors.Is(err, domain.ErrNotFound)`), behavior on DB errors (error wrapped and NOT `ErrNotFound`), FK violation (`&pgconn.PgError{Code: "23503"}`).
 - **Real Postgres** (tag `integration`, `TEST_DATABASE_URL`) for anything where SQL behavior matters, especially `ClaimDue` (second claim must not return the same reminder).
   `go test -tags integration ./internal/repository/postgres`
@@ -290,6 +342,8 @@ DoD: `/add`, `/list`, `/done` work locally; a test reminder with a deadline a fe
 10. /snooze on an already-done task replies "Напомню…" but the reminder never fires (ClaimDue skips done tasks). Minor UX, not fixed.
 11. Import drafts are lost on restart (in memory by design). An expired draft answers «черновик устарел», but its buttons stay on the message.
 12. `details` is stored by the import but not shown anywhere yet (reminders, `/list`).
+13. NetAcad: a mistyped lab cannot be deleted (only closed with `/labdone`); a module cannot be reset to "not started" (set `прошёлся` instead). Both are deliberate for now.
+14. NetAcad: status buttons on an old check-in stay active until one of them is pressed and still set their module, so an old `Прошёлся` can downgrade a module closed later (and clear its `done_at`); `Сегодня ничего` stores nothing and, like any status button, removes the buttons from its message.
 
 ---
 

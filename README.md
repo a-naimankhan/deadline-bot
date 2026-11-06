@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/a-naimankhan/deadline-bot/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/a-naimankhan/deadline-bot/actions/workflows/ci.yml)
 
-A personal Telegram bot in Go that tracks university deadlines for a single owner and nags until each task is marked done. It is built with PostgreSQL, a ticker + worker-pool scheduler, and a distroless Docker image. The bot talks in Russian, so the commands and messages below are shown in Russian with English glosses.
+A personal Telegram bot in Go that tracks university deadlines for a single owner and nags until each task is marked done. It also tracks progress through a NetAcad course and nags about the debt. It is built with PostgreSQL, a ticker + worker-pool scheduler, and a distroless Docker image. The bot talks in Russian, so the commands and messages below are shown in Russian with English glosses.
 
 <!-- TODO(owner): add docs/screenshot.png and uncomment: ![Bot in Telegram](docs/screenshot.png) -->
 
@@ -10,6 +10,7 @@ A personal Telegram bot in Go that tracks university deadlines for a single owne
 
 - The university uses MS Teams Assignments, and a student gets no API access to it. Instead, you copy the assignment text from Teams and paste it into the chat (optionally with the PDF), or type one `/add` line.
 - Reminders come at a fixed time (12:00 Almaty) and get louder on the deadline day, until you press "Сдал" ("Submitted").
+- NetAcad: the bot knows how many modules you promised to finish by which date, asks every evening what you actually did, and carries the shortfall forward as debt.
 - It is also a portfolio project focused on clean layering, testable concurrency and honest docs.
 
 ## Features
@@ -17,6 +18,7 @@ A personal Telegram bot in Go that tracks university deadlines for a single owne
 - Add, list, complete and snooze tasks from Telegram (owner only; every other chat is ignored and logged).
 - Import an assignment by pasting its text from MS Teams, with a draft to confirm first. The assignment PDF can be attached and is resent from the reminder with one button (see [Import from Teams](#import-from-teams)).
 - Automatic reminder schedule, described next.
+- NetAcad tracker: a module goal with a deadline, per-module statuses, labs, a computed debt and a daily check-in (see [NetAcad tracker](#netacad-tracker)).
 - Inline buttons on every reminder: `Сдал ✅` (done), `Отложить на 3ч` (snooze 3h), `До завтра` (until next 12:00).
 - One JSON log line per command or button, with duration and result. Task text is never logged.
 - No paid APIs: the import parser is plain Go (regexp), and files stay in Telegram.
@@ -55,7 +57,8 @@ Deadline 09:00 example: dday at 08:00 and one nag at 10:00.
 - `/list`: tasks not done yet, nearest deadline first, with the time left or `просрочено` (overdue)
 - `/done <id>`: mark done (`/done 7`)
 - `/snooze <id> <duration>`: extra reminder later
-- Any message without a leading `/`: import an assignment from Teams text (next section)
+- Any message without a leading `/`: import an assignment from Teams text (see [Import from Teams](#import-from-teams))
+- NetAcad: `/netgoal`, `/mod`, `/lab`, `/labdone`, `/net`, `/netreset` (see [NetAcad tracker](#netacad-tracker))
 
 ```
 /add БИС | Lab 5 | 23.11 23:59
@@ -154,9 +157,70 @@ Drafts:
 
 Error replies: `/done` (or the `Сдал ✅` button) on an unknown or already done task, and `/snooze` on an unknown id, give `Задачи #7 нет или она уже сдана.` (task #7 doesn't exist or is already done). Internal errors give a generic message; details go only to the logs.
 
+## NetAcad tracker
+
+For a course where you must finish N modules by a date. The bot keeps one goal, a status per module and a list of labs, and computes the plan and the debt from them. All replies are in Russian.
+
+### Commands
+
+| Command | What it does |
+|---|---|
+| `/netgoal 28 15.12` | Goal: 28 modules by 15.12 (`ДД.ММ` means this year, or `ДД.ММ.ГГГГ`; date only, not earlier than tomorrow, at most 366 days ahead; 1 to 200 modules). Repeating it changes the count and the date but keeps the start day, the marks and the labs. |
+| `/mod 5 закрыл`, `/mod 1-5 прочёл` | Set a status for one module or a range. `-`, `–` and `—` work in ranges. A module number above the goal is rejected with `❌ В цели модули 1–28. Поменять число: /netgoal` (the goal covers modules 1–28; change the count with `/netgoal`). |
+| `/lab Packet Tracer 4.2.1` | Add a lab (needs a goal; the name is up to 200 characters). The reply gives its id. |
+| `/labdone 3` | Mark lab #3 as done. |
+| `/net` | Summary, then a question about the next unfinished module with three buttons (no question once all modules are counted). |
+| `/netreset` | Erase the goal, the module marks and the labs, after a confirmation button (valid for 10 minutes; an older button answers `❌ кнопка устарела — набери /netreset ещё раз`, "the button is stale, run /netreset again", and deletes nothing). |
+
+Without a goal, the commands that need one answer `Цели NetAcad нет. Задай: /netgoal 28 15.12` (there is no NetAcad goal; set one).
+
+Statuses (case-insensitive; `ё` and `е` are the same):
+
+| Status | Words accepted | Counts toward the plan |
+|---|---|---|
+| `закрыл` (closed: read it and understood it) | `закрыл`, `закрыт`, `closed` | yes |
+| `прочёл` (read) | `прочёл`, `прочел`, `прочитал`, `read` | yes |
+| `прошёлся` (skimmed: clicked through) | `прошёлся`, `прошелся`, `прошёл`, `прошел`, `skim`, `skimmed` | no |
+
+Any status can replace any other, so a mistake is fixed by setting a new status. There is no way to return a module to "not started".
+
+### How the plan and the debt are computed
+
+Debt is computed on every request, never stored. Only `прочёл` and `закрыл` count.
+
+- The goal has a start day `S` (the day of the first `/netgoal`) and an end day `E` (inclusive). The plan has `D = E − S` days and starts on `S + 1`.
+- Whatever is counted on day `S` or earlier is the starting point (`Base`), not progress. So right after `/netgoal` you mark the modules you have already finished.
+- The cumulative target at the end of plan day `j` is `Base + ceil((N − Base) · j / D)`. Rounding up means a fraction of a module is never let slip, and the target on the last day is exactly `N`.
+- Debt = `max(0, target at the end of yesterday − done)`. "Plan for today" = `max(0, target at the end of today − done)`; whatever is left of it at midnight becomes debt.
+- After the end day, debt equals the number of modules left, and the summary says the deadline has passed.
+
+Example: `/netgoal 28 15.12` on 06.11 gives 39 plan days. The same day you mark `/mod 1-5 закрыл`, so `Base = 5`, 23 modules remain, about 0.6 per day. On 07.11 you read module 6 and then do nothing.
+
+| Day | Done | Target at the end of the day | Debt (target of the previous day − done) |
+|---|---|---|---|
+| 06.11 (setup day) | 5 | 5 | 0 |
+| 07.11 | 6 | 6 | 0 |
+| 09.11 | 6 | 7 | 1 |
+| 20.11 | 6 | 14 | 7 |
+
+On 20.11 the plan for today is 8 modules: the debt 7 plus today's own share. Running `/netgoal 28 31.12` then keeps the start day 06.11, so the targets are recomputed over 55 days and the debt shrinks to 5 instead of vanishing.
+
+### Check-ins
+
+- Every day at 21:00 (Asia/Almaty) the bot sends a summary of the day with the buttons `Закрыл`, `Прочёл`, `Прошёлся` for the next unfinished module and a fourth, `Сегодня ничего` ("nothing today"). The last one writes nothing to the database; it only appends a short (usually harsh) line to the message, like the other buttons do. Once all modules are counted, the summary comes without buttons.
+- After the goal date the bot also sends a nag at 12:00, with the same buttons.
+- The tone depends on the state: a plain summary, a harsher message when nothing was counted today, a setup-day message, and an overdue message that offers `/netgoal` for a new date.
+- A slot is open for 3 hours after its time (21:00 until midnight, 12:00 until 15:00). If the bot was down for that whole window, the slot is skipped rather than sent late. A restart inside the window does not send it twice.
+- When all modules are `прочёл` or `закрыл` and no lab is open, the bot stays silent.
+- Pressing any of the four buttons removes the buttons and adds a status line to the message; the three status buttons also set the module. The buttons on an old check-in still set their module.
+
+### Labs
+
+Labs have no debt, because they show up over time and a debt would jump with every new one. The summary shows how many are open, a pace based on the days left (for example `≈1 раз в 8 дн.`, "about once every 8 days"), and up to 5 open labs with their ids. Labs are marked done only with `/labdone <id>`; `/net` has no lab buttons.
+
 ## Architecture
 
-Layers: delivery (telegram) -> service -> repository (pgx); the health endpoint pings the pool directly. Interfaces are declared on the consumer side: `service.TaskRepo`, `scheduler.Store`, `scheduler.Notifier`, `telegram.TaskService`, `health.Pinger`.
+Layers: delivery (telegram) -> service -> repository (pgx); the health endpoint pings the pool directly. Interfaces are declared on the consumer side: `service.TaskRepo`, `service.NetRepo`, `scheduler.Store`, `scheduler.Notifier`, `scheduler.CheckinStore`, `scheduler.CheckinService`, `scheduler.CheckinNotifier`, `telegram.TaskService`, `telegram.NetService`, `health.Pinger`.
 
 ```mermaid
 flowchart LR
@@ -165,6 +229,11 @@ flowchart LR
   SVC --> REPO["repository/postgres (pgx)"]
   SCHED["scheduler: ticker 1m + 3 workers"] -->|"ClaimDue / MarkSent"| REPO
   SCHED -->|Send| NOTIF["telegram Notifier, 1 msg/s"]
+  CHECK["scheduler: check-in loop, 12:00 and 21:00"] -->|BuildCheckin| NETSVC["service: NetAcad plan and debt"]
+  CHECK -->|"ClaimCheckin / MarkCheckinSent"| REPO
+  NETSVC --> REPO
+  CHECK -->|SendCheckin| NOTIF
+  BOT --> NETSVC
   NOTIF --> TG
   REPO --> PG[("PostgreSQL")]
   HEALTH["GET /healthz"] -->|Ping| PG
@@ -179,9 +248,16 @@ flowchart LR
 5. If the send fails, the reminder is not marked; after the 5-minute lease it is claimed again. If the send succeeds but `MarkSent` fails, a duplicate is possible. The delivery semantics are at-least-once: a duplicate reminder beats a missed deadline.
 6. Rationale for SKIP LOCKED + lease: the claim is atomic in the database, so correctness does not depend on running exactly one process, for example when an old and a new container overlap during a redeploy.
 
+### Life of a check-in
+
+1. A second loop (`scheduler.Checkins`) has its own ticker (1 minute) but lives in the same `errgroup`. For each slot that is open right now (21:00, and 12:00 for the overdue nag), it asks the service whether there is anything to say.
+2. If there is, it claims the slot in `net_checkins` with the same 5-minute lease as reminders. The claim is one atomic `INSERT … ON CONFLICT DO UPDATE … WHERE`, so a restart or a second instance cannot send the same slot twice.
+3. The message goes through the same `Notifier` as reminders, so both loops share one rate limiter (1 message/s). Then the slot is marked sent with the same shutdown-safe timeout.
+4. A failed send is retried once its 5-minute lease expires, on a later tick inside the 3-hour window. A crash between send and mark can give one duplicate, as with reminders.
+
 ### Graceful shutdown
 
-- SIGINT/SIGTERM cancels the root context. `errgroup` runs the bot, the scheduler and the health server; if one fails, the others stop too.
+- SIGINT/SIGTERM cancels the root context. `errgroup` runs the bot, the scheduler, the check-in loop and the health server; if one fails, the others stop too.
 - The scheduler stops claiming, closes the jobs channel and waits for its workers.
 - `MarkSent` runs under `context.WithTimeout(context.WithoutCancel(ctx), 5s)`, so a reminder that was already sent is still recorded during shutdown.
 - The health server shuts down with a 5s timeout, and the DB pool is closed last.
@@ -248,7 +324,7 @@ See [.env.example](.env.example) and [docker-compose.yaml](docker-compose.yaml).
 
 - `.env` is optional. It is loaded from the current directory or the nearest parent, and real environment variables take precedence.
 - If required variables are missing, the bot exits with code 1 and lists all of them.
-- Fixed in code on purpose (not configurable): timezone Asia/Almaty, reminder hour 12:00, tick 1 min, 3 workers, claim batch 50, lease 5 min, nag every 2h (max 6), send rate 1 msg/s, DB ping timeout 2s.
+- Fixed in code on purpose (not configurable): timezone Asia/Almaty, reminder hour 12:00, NetAcad check-ins at 21:00 (and 12:00 after the goal date) with a 3h window, tick 1 min, 3 workers, claim batch 50, lease 5 min, nag every 2h (max 6), send rate 1 msg/s, DB ping timeout 2s.
 
 ## Testing
 
@@ -277,9 +353,11 @@ docker stop deadline-bot-testdb
   - bot commands, buttons and the stranger filter, against a fake Telegram API;
   - notifier texts and buttons (including a cancelled rate-limit wait that sends nothing);
   - the scheduler: send then mark, a failed send is never marked, a claim error does not stop the loop, MarkSent survives shutdown;
+  - NetAcad: the plan and debt math (table-driven, including the worked example above), service use cases, command and range parsers, texts and buttons, check-in sending, and the check-in loop with its 3h window;
   - the health handler;
   - repository error mapping with pgxmock;
-  - `ClaimDue` never returning the same reminder twice, and `file_id` surviving a round trip (integration).
+  - `ClaimDue` never returning the same reminder twice, and `file_id` surviving a round trip (integration);
+  - NetAcad storage (integration): `DATE` round trip, `done_at` rules, the check-in claim lease and the reset. That test skips itself if the NetAcad tables already hold data.
 
 ## Project layout
 
@@ -288,18 +366,19 @@ docker stop deadline-bot-testdb
 ├── cmd/bot/main.go             # wiring: config, logger, DB pool, migrations, errgroup; -healthcheck mode
 ├── internal/
 │   ├── config/                 # env parsing and constants
-│   ├── domain/                 # Task, Reminder, domain errors
+│   ├── domain/                 # Task, Reminder, NetAcad types, domain errors
 │   ├── logger/                 # global JSON slog logger
-│   ├── service/                # PlanReminders (pure) and task use cases
-│   ├── scheduler/              # ticker + worker pool, at-least-once delivery
-│   ├── repository/postgres/    # pgx repository, ClaimDue lease, goose migrator
+│   ├── service/                # PlanReminders and task use cases; NetAcad plan/debt math (netplan.go) and use cases (netacad.go)
+│   ├── scheduler/              # reminder ticker + worker pool (scheduler.go); NetAcad check-in loop (checkins.go)
+│   ├── repository/postgres/    # pgx repository, ClaimDue lease, NetAcad storage (netacad.go, checkins.go), goose migrator
 │   └── delivery/
-│       ├── telegram/           # commands, buttons, parsers, Teams import + drafts, rate-limited notifier
+│       ├── telegram/           # commands, buttons, parsers, Teams import + drafts, NetAcad commands and texts (netacad.go, netparse.go), rate-limited notifier
 │       └── health/             # /healthz server and -healthcheck client
-├── migrations/                 # goose SQL files + embed.go
+├── migrations/                 # goose SQL files (00004 = NetAcad tables) + embed.go
 ├── .github/workflows/ci.yml
 ├── Dockerfile, .dockerignore, docker-compose.yaml
-├── Makefile, .env.example, go.mod, go.sum
+├── Makefile, .env.example, .gitattributes, .gitignore, go.mod, go.sum
+├── README.md
 └── AGENTS/AGENTS.md            # design notes and decision log
 ```
 
@@ -313,6 +392,13 @@ One line each; the full log is in [AGENTS/AGENTS.md](AGENTS/AGENTS.md) (section 
 - Attachments are stored as Telegram `file_id` only: no file storage on the server.
 - All reminders (including nags) are planned when the task is created. The scheduler stays simple (claim, send, mark) and holds no business rules.
 - At-least-once delivery with a DB lease: a duplicate reminder is cheaper than a missed deadline, and a crashed worker cannot lose one.
+- NetAcad debt is computed from marks and dates on every request, never stored: it cannot drift, and changing the goal date recomputes it.
+- Cumulative targets are rounded up (`ceil`): the plan is a little stricter early and never lets a fraction of a module slip.
+- Whatever is marked on the day the goal is created is the starting point, not progress, and a repeated `/netgoal` keeps the start day. Otherwise one command could wipe the debt.
+- Only `прочёл` and `закрыл` count: "skimmed" is an honest status that does not hide a gap.
+- Goal and check-in dates are `DATE` columns holding Almaty calendar days, which keeps day arithmetic free of time zone and DST questions.
+- Check-ins reuse the reminder machinery: a DB lease per (date, slot) and the same `Notifier` with its rate limiter. A 3-hour window stops a restart from sending stale slots.
+- `/netreset` confirms with a button that carries a timestamp and expires in 10 minutes: no token table and no in-memory state, and an old button cannot erase a goal created later.
 - `done_at TIMESTAMPTZ NULL` instead of a status enum: it records both the fact and the time, and there are only two states.
 - `BIGSERIAL` IDs: the owner types `/done 7` by hand.
 - Interfaces live on the consumer side: each layer depends only on what it uses, and fakes in tests are trivial.
@@ -326,8 +412,10 @@ One line each; the full log is in [AGENTS/AGENTS.md](AGENTS/AGENTS.md) (section 
 ## Limitations
 
 - Single user by design.
-- The timezone and the 12:00 reminder time are fixed in code.
-- There is no edit or delete command; a wrong task can only be marked done.
+- The timezone and the reminder and check-in times are fixed in code.
+- There is no edit or delete command for tasks; a wrong task can only be marked done.
+- NetAcad: one goal at a time; a module cannot go back to "not started" (set `прошёлся` instead); there is no `/labdel` (a mistyped lab can only be closed with `/labdone`); labs have no buttons; the check-in hours are fixed in code.
+- NetAcad progress is typed in by hand; there is no screenshot input yet.
 - `/add` sets subject, title and deadline only; `details` is filled only by the Teams import and is not shown in reminders yet.
 - The import understands the Russian Teams interface only (`Срок заканчивается …`).
 - Import drafts are lost on restart.
@@ -338,7 +426,7 @@ One line each; the full log is in [AGENTS/AGENTS.md](AGENTS/AGENTS.md) (section 
 
 ## Roadmap
 
-- **NetAcad tracker** (next): `/netgoal X Y` (X topics in Y days), a daily check-in with buttons, and unfinished topics carried over as debt. Debt is computed, not stored. The `netacad_goals` table already exists; there is no code yet.
+- **NetAcad tracker**: done (goal, module statuses, labs, computed debt, daily check-ins). Possible next steps: progress from a screenshot, a way to reset a module or delete a lab.
 - **Teams e-mail import**: read the Teams notification e-mails over IMAP (forwarded to Gmail) and send the same drafts automatically.
 - **Parsing microservice**: a separate Go service that turns PDFs and screenshots of assignments into text.
 - **Deploy**: the same image plus env on an always-on free host. Long polling needs a process that does not sleep.

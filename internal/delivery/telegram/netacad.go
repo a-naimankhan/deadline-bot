@@ -327,7 +327,7 @@ func nothingStatus(p domain.NetProgress) string {
 	return fmt.Sprintf("😤 Записал: сегодня ноль. К утру долг будет %d %s.", p.LeftToday, plural(p.LeftToday, "модуль", "модуля", "модулей"))
 }
 
-// netKeyboard — кнопки статуса для модуля; «Сегодня ничего» только в вечерней сводке.
+// netKeyboard — кнопки статуса для модуля; «Сегодня ничего» — в сводках (21:00 и 12:00), не в /net.
 func netKeyboard(module int, withNothing bool) *models.InlineKeyboardMarkup {
 	data := func(code string) string { return fmt.Sprintf("%s:%d:%s", cbNet, module, code) }
 	rows := [][]models.InlineKeyboardButton{{
