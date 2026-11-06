@@ -4,9 +4,11 @@ import (
 	"deadline-bot/internal/delivery/telegram"
 	"deadline-bot/internal/repository/postgres"
 	"deadline-bot/internal/scheduler"
+	"deadline-bot/internal/service"
 )
 
 var (
+	_ service.NetRepo    = (*postgres.Repo)(nil)
 	_ scheduler.Store    = (*postgres.Repo)(nil)
 	_ scheduler.Notifier = (*telegram.Notifier)(nil)
 )

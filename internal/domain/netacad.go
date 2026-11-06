@@ -1,6 +1,9 @@
 package domain
 
-import "time"
+import (
+	"fmt"
+	"time"
+)
 
 // Лимиты NetAcad. Проверяются в сервисе и парсере; в БД только базовые CHECK.
 const (
@@ -65,4 +68,49 @@ const (
 type CheckinSlot struct {
 	Date time.Time
 	Kind CheckinKind
+}
+
+// ModuleRangeError — номер модуля за пределами цели. Для errors.Is это ErrInvalidInput.
+type ModuleRangeError struct{ Total int }
+
+func (e ModuleRangeError) Error() string { return fmt.Sprintf("module out of range 1..%d", e.Total) }
+func (e ModuleRangeError) Unwrap() error { return ErrInvalidInput }
+
+// NetProgress — всё, что известно о прогрессе на момент расчёта. Считается, не хранится.
+type NetProgress struct {
+	Total      int
+	Today      time.Time // локальная дата, полночь UTC
+	StartDate  time.Time
+	EndDate    time.Time
+	PlanDays   int     // D = End − Start
+	DayIndex   int     // k: сколько дней плана началось (с сегодняшним), 0..D
+	DaysLeft   int     // End − Today + 1, 0 если просрочено
+	Overdue    bool    // Today > End
+	PerDay     float64 // (Total − Base) / D, только для показа
+	Base       int     // засчитано в день старта и раньше
+	Done       int     // прочёл + закрыл среди 1..Total
+	Closed     int
+	Read       int
+	Skimmed    int
+	NotStarted int
+	DoneToday  int
+
+	TargetToday     int // накопленная цель к концу сегодня
+	TargetYesterday int // накопленная цель к концу вчера
+	Debt            int // max(0, TargetYesterday − Done)
+	LeftToday       int // max(0, TargetToday − Done) — «план на сегодня»
+	Remaining       int // Total − Done
+	NextModule      int // первый не прочёл/закрыл; 0 — все
+
+	LabsTotal     int
+	LabsOpen      int
+	LabsDoneToday int
+	OpenLabs      []Lab // по id
+	AllDone       bool  // Remaining == 0 && LabsOpen == 0
+}
+
+// NetCheckin — сводка для слота: что отправить.
+type NetCheckin struct {
+	Slot     CheckinSlot
+	Progress NetProgress
 }
