@@ -254,8 +254,12 @@ func checkinText(c domain.NetCheckin) string {
 	case p.DayIndex == 0:
 		return fmt.Sprintf("📚 NetAcad — день старта, %s. План считается с завтра.\n%s%s", fmtDate(p.Today), body, q)
 	case p.DoneToday == 0 && p.LabsDoneToday == 0:
+		warn := "Не добьёшь сегодня — завтра это долг."
+		if p.Debt > 0 {
+			warn = "Долг сам себя не закроет."
+		}
 		s := fmt.Sprintf("😤 NetAcad, %s: за сегодня ноль.\n"+
-			"Ни одного модуля «прочёл» или «закрыл». Долг сам себя не закроет.\n%s", fmtDate(p.Today), body)
+			"Ни одного модуля «прочёл» или «закрыл». %s\n%s", fmtDate(p.Today), warn, body)
 		if p.NextModule > 0 {
 			s += fmt.Sprintf("\nЕщё не поздно: открой модуль %d прямо сейчас.", p.NextModule)
 		}
@@ -311,7 +315,10 @@ func modStatusLine(from, to int, st domain.ModuleStatus) string {
 func nothingStatus(p domain.NetProgress) string {
 	switch {
 	case p.Overdue:
-		return fmt.Sprintf("😤 Записал. Срок прошёл, осталось %d из %d — в 12:00 спрошу снова.", p.Remaining, p.Total)
+		return fmt.Sprintf("😤 Записал. Срок прошёл, осталось %d из %d — спрошу снова в следующей сводке.", p.Remaining, p.Total)
+	case p.DayIndex == 0:
+		// В день старта отмеченное — это база, а не прогресс.
+		return "Записал. План стартует завтра."
 	case p.DoneToday > 0:
 		return fmt.Sprintf("Записал. Хотя сегодня уже засчитано %d — завтра продолжай.", p.DoneToday)
 	case p.LeftToday == 0:

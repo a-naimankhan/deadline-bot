@@ -27,7 +27,8 @@ type CheckinNotifier interface {
 }
 
 // Checkins раз в tick отправляет ежедневные сводки NetAcad: вечером всегда, в обед — только после срока.
-// Слот берётся в работу в БД (аренда), поэтому рестарт и повторные тики не дают дублей.
+// Слот берётся в работу в БД (аренда), поэтому рестарт и повторные тики не дают дублей —
+// кроме сбоя MarkCheckinSent после отправки (at-least-once, как у напоминаний).
 type Checkins struct {
 	store       CheckinStore
 	svc         CheckinService
