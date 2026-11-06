@@ -113,6 +113,7 @@ func newTestBot(t *testing.T, svc *fakeService, now time.Time) (*Bot, *fakeSende
 	return &Bot{
 		api:     api,
 		svc:     svc,
+		net:     &fakeNet{},
 		ownerID: ownerID,
 		loc:     almaty(t),
 		clock:   func() time.Time { return now },

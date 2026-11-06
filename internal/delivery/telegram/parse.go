@@ -41,6 +41,11 @@ func ParseAdd(args string, now time.Time, loc *time.Location) (service.AddTaskIn
 }
 
 func parseDeadline(raw string, now time.Time, loc *time.Location) (time.Time, error) {
+	return parseDateTime(raw, now, loc, addUsage)
+}
+
+// parseDateTime разбирает «ДД.ММ[.ГГГГ] [ЧЧ:ММ]»; usage подставляется в сообщение «не понял дату».
+func parseDateTime(raw string, now time.Time, loc *time.Location, usage string) (time.Time, error) {
 	s := strings.Join(strings.Fields(raw), " ")
 	hasTime := strings.Contains(s, ":")
 
@@ -48,7 +53,7 @@ func parseDeadline(raw string, now time.Time, loc *time.Location) (time.Time, er
 	if !ok {
 		t, ok = tryLayouts(s, layoutsNoYear, loc)
 		if !ok {
-			return time.Time{}, invalid(fmt.Sprintf("не понял дату %q; %s", s, addUsage))
+			return time.Time{}, invalid(fmt.Sprintf("не понял дату %q; %s", s, usage))
 		}
 		// Год подставляем после разбора: 29.02 без года проверяется уже в нужном году.
 		withYear := time.Date(now.In(loc).Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), 0, 0, loc)

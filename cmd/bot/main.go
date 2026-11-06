@@ -114,7 +114,9 @@ func run() error {
 	repo := postgres.New(pool)
 	svc := service.New(repo, cfg.Location, cfg.ReminderHour, time.Now)
 
-	bot, err := telegram.New(cfg.TelegramToken, cfg.OwnerChatID, svc, cfg.Location, time.Now)
+	netSvc := service.NewNet(repo, cfg.Location, time.Now)
+
+	bot, err := telegram.New(cfg.TelegramToken, cfg.OwnerChatID, svc, netSvc, cfg.Location, time.Now)
 	if err != nil {
 		return fmt.Errorf("init bot: %w", err)
 	}

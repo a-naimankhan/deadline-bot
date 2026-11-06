@@ -26,6 +26,16 @@ type TaskService interface {
 	SnoozeUntilTomorrow(ctx context.Context, taskID int64) (time.Time, error)
 }
 
+// NetService — то, что telegram-слою нужно от NetAcad-трекера.
+type NetService interface {
+	SetGoal(ctx context.Context, total int, end time.Time) (domain.NetProgress, bool, error)
+	SetModules(ctx context.Context, from, to int, st domain.ModuleStatus) (domain.NetProgress, error)
+	AddLab(ctx context.Context, name string) (domain.Lab, domain.NetProgress, error)
+	LabDone(ctx context.Context, id int64) (domain.NetProgress, error)
+	Progress(ctx context.Context) (domain.NetProgress, error)
+	Reset(ctx context.Context) error
+}
+
 // sender — минимум Bot API, который нужен слою. *bot.Bot его реализует, в тестах — фейк.
 type sender interface {
 	SendMessage(ctx context.Context, params *bot.SendMessageParams) (*models.Message, error)
@@ -38,6 +48,7 @@ type Bot struct {
 	tg      *bot.Bot
 	api     sender
 	svc     TaskService
+	net     NetService
 	ownerID int64
 	loc     *time.Location
 	clock   func() time.Time
@@ -46,8 +57,8 @@ type Bot struct {
 }
 
 // New создаёт бота. bot.New ходит в Telegram (getMe), поэтому неверный токен — ошибка здесь.
-func New(token string, ownerID int64, svc TaskService, loc *time.Location, clock func() time.Time) (*Bot, error) {
-	b := &Bot{svc: svc, ownerID: ownerID, loc: loc, clock: clock, log: logger.Get()}
+func New(token string, ownerID int64, svc TaskService, net NetService, loc *time.Location, clock func() time.Time) (*Bot, error) {
+	b := &Bot{svc: svc, net: net, ownerID: ownerID, loc: loc, clock: clock, log: logger.Get()}
 	tg, err := bot.New(token,
 		bot.WithDefaultHandler(func(ctx context.Context, _ *bot.Bot, u *models.Update) { b.handle(ctx, u) }),
 		bot.WithErrorsHandler(func(err error) { b.log.Error("telegram", "err", err) }),
@@ -66,6 +77,12 @@ func (b *Bot) Run(ctx context.Context) error {
 		{Command: "list", Description: "Несданные задачи"},
 		{Command: "done", Description: "Сдал: /done <id>"},
 		{Command: "snooze", Description: "Отложить: /snooze <id> 3h"},
+		{Command: "netgoal", Description: "Цель NetAcad: /netgoal 28 15.12"},
+		{Command: "mod", Description: "Модуль: /mod 1-5 закрыл"},
+		{Command: "lab", Description: "Добавить лабу"},
+		{Command: "labdone", Description: "Лаба сделана: /labdone <id>"},
+		{Command: "net", Description: "Сводка NetAcad"},
+		{Command: "netreset", Description: "Стереть всё по NetAcad"},
 	}})
 	if err != nil {
 		b.log.Warn("set bot commands", "err", err)
@@ -120,6 +137,18 @@ func (b *Bot) handleMessage(ctx context.Context, m *models.Message) {
 		reply, id, err = b.cmdDone(ctx, args)
 	case "/snooze":
 		reply, id, err = b.cmdSnooze(ctx, args)
+	case "/netgoal":
+		reply, id, err = b.cmdNetGoal(ctx, args)
+	case "/mod":
+		reply, id, err = b.cmdMod(ctx, args)
+	case "/lab":
+		reply, id, err = b.cmdLab(ctx, args)
+	case "/labdone":
+		reply, id, err = b.cmdLabDone(ctx, args)
+	case "/net":
+		reply, markup, err = b.cmdNet(ctx)
+	case "/netreset":
+		reply, markup = b.cmdNetReset()
 	default:
 		switch {
 		case text != "" && !strings.HasPrefix(cmd, "/"):
@@ -137,7 +166,7 @@ func (b *Bot) handleMessage(ctx context.Context, m *models.Message) {
 		reply, markup = b.errorText(err, id), nil
 	}
 	b.send(ctx, m.Chat.ID, reply, markup)
-	b.logResult("command handled", "cmd", cmd, idKey(cmd == "import" || cmd == "attach"), id, start, err)
+	b.logResult("command handled", "cmd", cmd, idKeyFor(cmd), id, start, err)
 }
 
 // splitCommand: "/add@MyBot  БИС | ..." → ("/add", "БИС | ...").
@@ -271,8 +300,17 @@ func (b *Bot) cmdSnooze(ctx context.Context, args string) (string, int64, error)
 }
 
 // Данные кнопок: done:<id>, snooze:<id>:3h, snooze:<id>:tomorrow;
-// для черновиков импорта imp:<draft>, impx:<draft>; файл задания file:<id>.
+// для черновиков импорта imp:<draft>, impx:<draft>; файл задания file:<id>;
+// NetAcad: net:<модуль>:closed|read|skim|none, стереть всё nrst:<unix>, отмена nrstx:<unix>.
 const (
+	cbNet            = "net"
+	cbNetClosed      = "closed"
+	cbNetRead        = "read"
+	cbNetSkim        = "skim"
+	cbNetNone        = "none"
+	cbNetReset       = "nrst"
+	cbNetResetCancel = "nrstx"
+
 	cbDone           = "done"
 	cbSnooze         = "snooze"
 	cbSnooze3h       = "3h"
@@ -290,6 +328,13 @@ const (
 	actionImport         = "import"
 	actionImportCancel   = "import_cancel"
 	actionFile           = "file"
+
+	actionNetClosed      = "net_closed"
+	actionNetRead        = "net_read"
+	actionNetSkim        = "net_skim"
+	actionNetNone        = "net_none"
+	actionNetReset       = "net_reset"
+	actionNetResetCancel = "net_reset_cancel"
 )
 
 // parseCallback разбирает данные кнопки. ok=false — кнопка не наша или битая.
@@ -315,6 +360,21 @@ func parseCallback(data string) (action string, id int64, ok bool) {
 		return actionImportCancel, id, true
 	case parts[0] == cbFile && len(parts) == 2:
 		return actionFile, id, true
+	case parts[0] == cbNet && len(parts) == 3:
+		switch parts[2] {
+		case cbNetClosed:
+			return actionNetClosed, id, true
+		case cbNetRead:
+			return actionNetRead, id, true
+		case cbNetSkim:
+			return actionNetSkim, id, true
+		case cbNetNone:
+			return actionNetNone, id, true
+		}
+	case parts[0] == cbNetReset && len(parts) == 2:
+		return actionNetReset, id, true
+	case parts[0] == cbNetResetCancel && len(parts) == 2:
+		return actionNetResetCancel, id, true
 	}
 	return "", 0, false
 }
@@ -333,8 +393,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *models.CallbackQuery) {
 		short = b.errorText(err, id)
 	}
 	b.answer(ctx, cq.ID, short)
-	isDraft := action == actionImport || action == actionImportCancel
-	b.logResult("callback handled", "action", action, idKey(isDraft), id, start, err)
+	b.logResult("callback handled", "action", action, idKeyFor(action), id, start, err)
 
 	// Сообщение старше 48ч бывает недоступно — тогда просто не редактируем.
 	// Пустой status — действие не меняет сообщение (кнопки остаются).
@@ -355,6 +414,10 @@ func (b *Bot) handleCallback(ctx context.Context, cq *models.CallbackQuery) {
 // runCallback выполняет действие кнопки. short — всплывающий ответ,
 // status — строка, которую дописываем в сообщение с напоминанием.
 func (b *Bot) runCallback(ctx context.Context, action string, id int64) (short, status string, err error) {
+	if strings.HasPrefix(action, "net_") {
+		return b.runNetCallback(ctx, action, id)
+	}
+
 	switch action {
 	case actionImport:
 		in, ok := b.drafts.take(id, b.clock())
@@ -448,15 +511,27 @@ func (b *Bot) logResult(msg, key, name, idName string, id int64, start time.Time
 		b.log.Info(msg, append(attrs, "result", "invalid_input")...)
 	case errors.Is(err, domain.ErrNotFound):
 		b.log.Info(msg, append(attrs, "result", "not_found")...)
+	case errors.Is(err, domain.ErrNoGoal):
+		b.log.Info(msg, append(attrs, "result", "no_goal")...)
 	default:
 		b.log.Error(msg, append(attrs, "result", "error", "err", err)...)
 	}
 }
 
-// idKey — под каким ключом писать id в лог: у импорта это номер черновика, а не задачи.
-func idKey(draft bool) string {
-	if draft {
+// idKeyFor — под каким ключом писать id в лог для команды или действия кнопки:
+// у импорта это номер черновика, у NetAcad — модуль, лаба и т.п., а не задача.
+func idKeyFor(name string) string {
+	switch name {
+	case "import", "attach", actionImportCancel: // "import" = и команда, и actionImport
 		return "draft_id"
+	case "/lab", "/labdone":
+		return "lab_id"
+	case "/mod", actionNetClosed, actionNetRead, actionNetSkim, actionNetNone:
+		return "module"
+	case "/netgoal":
+		return "total"
+	case actionNetReset, actionNetResetCancel:
+		return "asked_at"
 	}
 	return "task_id"
 }
@@ -465,9 +540,17 @@ func idKey(draft bool) string {
 // (они на русском), внутренние наружу не выдаём.
 func (b *Bot) errorText(err error, id int64) string {
 	var ie inputError
+	var re domain.ModuleRangeError
+	var lnf labNotFoundError
 	switch {
 	case errors.As(err, &ie):
 		return "❌ " + ie.Error()
+	case errors.As(err, &re):
+		return fmt.Sprintf("❌ В цели модули 1–%d. Поменять число: /netgoal", re.Total)
+	case errors.Is(err, domain.ErrNoGoal):
+		return "Цели NetAcad нет. Задай: /netgoal 28 15.12"
+	case errors.As(err, &lnf):
+		return fmt.Sprintf("Лабы #%d нет или она уже сделана.", lnf.id)
 	case errors.Is(err, domain.ErrInvalidInput):
 		return "❌ Проверь данные. " + helpText
 	case errors.Is(err, domain.ErrNotFound):
@@ -487,6 +570,12 @@ const helpText = `Команды:
 /list — несданные задачи
 /done <id> — сдал
 /snooze <id> <время> — отложить, например /snooze 7 3h
+
+NetAcad:
+/netgoal 28 15.12 — цель: 28 модулей до 15.12
+/mod 5 закрыл, /mod 1-5 прочёл — отметить модули (закрыл, прочёл, прошёлся)
+/lab <название> — добавить лабу, /labdone <id> — лаба сделана
+/net — сводка, /netreset — стереть всё по NetAcad
 
 Или просто пришли задание из Teams: первой строкой предмет, дальше скопированный текст.
 PDF задания можно прислать с этим текстом в подписи или следом отдельным сообщением.`

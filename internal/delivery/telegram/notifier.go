@@ -56,6 +56,21 @@ func (n *Notifier) Send(ctx context.Context, r domain.DueReminder) error {
 	return nil
 }
 
+// SendCheckin отправляет ежедневную сводку NetAcad. Реализует scheduler.CheckinNotifier.
+func (n *Notifier) SendCheckin(ctx context.Context, c domain.NetCheckin) error {
+	if err := n.limiter.Wait(ctx); err != nil {
+		return fmt.Errorf("rate limit wait: %w", err)
+	}
+	var markup models.ReplyMarkup // nil-интерфейс, если кнопок нет (не *InlineKeyboardMarkup(nil))
+	if c.Progress.NextModule > 0 {
+		markup = netKeyboard(c.Progress.NextModule, true)
+	}
+	if _, err := n.api.SendMessage(ctx, &bot.SendMessageParams{ChatID: n.chatID, Text: checkinText(c), ReplyMarkup: markup}); err != nil {
+		return fmt.Errorf("send checkin %s %s: %w", c.Slot.Date.Format("2006-01-02"), c.Slot.Kind, err)
+	}
+	return nil
+}
+
 func reminderText(r domain.DueReminder, now time.Time, loc *time.Location) string {
 	t := r.Task
 	what := fmt.Sprintf("%s — %s (#%d)", t.Subject, t.Title, t.ID)

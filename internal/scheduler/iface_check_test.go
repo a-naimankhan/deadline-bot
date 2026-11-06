@@ -8,7 +8,8 @@ import (
 )
 
 var (
-	_ service.NetRepo    = (*postgres.Repo)(nil)
-	_ scheduler.Store    = (*postgres.Repo)(nil)
-	_ scheduler.Notifier = (*telegram.Notifier)(nil)
+	_ service.NetRepo     = (*postgres.Repo)(nil)
+	_ telegram.NetService = (*service.Net)(nil)
+	_ scheduler.Store     = (*postgres.Repo)(nil)
+	_ scheduler.Notifier  = (*telegram.Notifier)(nil)
 )
