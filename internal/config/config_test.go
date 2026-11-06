@@ -51,6 +51,12 @@ func TestLoad(t *testing.T) {
 				if cfg.HTTPPort != 8080 {
 					t.Errorf("HTTPPort = %d, want 8080", cfg.HTTPPort)
 				}
+				if cfg.NetNoonHour != 12 {
+					t.Errorf("NetNoonHour = %d, want 12", cfg.NetNoonHour)
+				}
+				if cfg.NetEveningHour != 21 {
+					t.Errorf("NetEveningHour = %d, want 21", cfg.NetEveningHour)
+				}
 			},
 		},
 		{

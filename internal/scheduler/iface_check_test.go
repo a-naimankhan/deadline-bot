@@ -12,4 +12,8 @@ var (
 	_ telegram.NetService = (*service.Net)(nil)
 	_ scheduler.Store     = (*postgres.Repo)(nil)
 	_ scheduler.Notifier  = (*telegram.Notifier)(nil)
+
+	_ scheduler.CheckinStore    = (*postgres.Repo)(nil)
+	_ scheduler.CheckinService  = (*service.Net)(nil)
+	_ scheduler.CheckinNotifier = (*telegram.Notifier)(nil)
 )

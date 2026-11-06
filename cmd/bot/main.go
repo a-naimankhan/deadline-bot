@@ -120,7 +120,10 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("init bot: %w", err)
 	}
-	sched := scheduler.NewScheduler(repo, bot.Notifier(), cfg.Workers, cfg.Tick, time.Now)
+	// Один Notifier на оба цикла — общий rate limiter для напоминаний и сводок.
+	notifier := bot.Notifier()
+	sched := scheduler.NewScheduler(repo, notifier, cfg.Workers, cfg.Tick, time.Now)
+	checkins := scheduler.NewCheckins(repo, netSvc, notifier, cfg.Location, cfg.NetNoonHour, cfg.NetEveningHour, cfg.Tick, time.Now)
 
 	// *pgxpool.Pool удовлетворяет health.Pinger — проверяется компиляцией здесь.
 	healthSrv := health.NewServer(fmt.Sprintf(":%d", cfg.HTTPPort), pool)
@@ -129,6 +132,7 @@ func run() error {
 	g, gctx := errgroup.WithContext(ctx)
 	g.Go(func() error { return bot.Run(gctx) })
 	g.Go(func() error { return sched.Run(gctx) })
+	g.Go(func() error { return checkins.Run(gctx) })
 	g.Go(func() error { return healthSrv.Run(gctx) })
 
 	log.Info("bot is running")
