@@ -1,7 +1,7 @@
 # Deadline Bot — AGENTS.md
 
 Single source of truth for humans and AI agents working on this repo.
-Last updated: 2026-11-06. If code and this file disagree, the code wins: fix this file.
+Last updated: 2026-11-10. If code and this file disagree, the code wins: fix this file.
 
 ---
 
@@ -13,6 +13,7 @@ Nickname: "mini Jarvis". It is also a public pet project for GitHub / portfolio,
 ### Features
 1. **University deadlines.** The owner has no API access to MS Teams (Assignments). Tasks come in two ways:
    - paste the assignment text from Teams (first line = subject) → draft with «Добавить ✅ / Отмена» → task; the PDF can be attached (caption or next message) and is resent by the «📎 Задание» reminder button;
+   - send the assignment PDF with a one-line caption (`ФБИС` or `ФБИС | Лаба 3`) → the bot gets the text from the pdf-parser service, finds the deadline after an explicit keyword → the same draft. Optional: on only when `PDF_PARSER_URL` is set;
    - manual `/add БИС | Lab 5 | 23.10 23:59`.
    The bot sends reminders at **12:00 Asia/Almaty**: 2 days before, 1 day before, and on the deadline day (loud message: "СЕГОДНЯ ДЕДЛАЙН, СДАЙ").
    Every reminder has inline buttons: **Сдал ✅**, **Отложить на 3ч**, **До завтра**.
@@ -23,7 +24,7 @@ Nickname: "mini Jarvis". It is also a public pet project for GitHub / portfolio,
    - The plan and the **debt are computed, never stored** (`service.ComputeNet`, formula in §8).
    - Check-ins: 21:00 Asia/Almaty every day with buttons Закрыл / Прочёл / Прошёлся / Сегодня ничего; after the goal date also a 12:00 nag. A slot is open 3h, missed slots are skipped; everything done (all modules and labs) → silence.
    - Later: progress via screenshot.
-3. **Parsing microservice** (stage 3): separate Go service that parses PDF / screenshots into text. Based on the owner's unfinished "file processing system" in Go.
+3. **Parsing microservice** (stage 3): **PDF part done.** A separate repository, `pdf-parser` (next to this one on the owner's machine, not on GitHub yet): text layer via `ledongthuc/pdf`, OCR of scanned pages via poppler `pdftoppm` + Tesseract, SQLite cache by SHA-256, bearer-token HTTP API. The owner's old "File-managment-system" was reviewed and not reused (no cache, no PDF reading). Screenshots are a later step.
 4. **Deploy** (stage 4): free hosting. The laptop cannot be a server.
 
 ### Non-goals (for now)
@@ -62,6 +63,7 @@ Conventional style, one commit per step: `feat(config): ...`, `feat(repo): ...`,
 - Telegram: `github.com/go-telegram/bot` v1.27.0 (long polling); `golang.org/x/time/rate` limits reminder sends; `golang.org/x/sync/errgroup` in `main`.
 - Logging: stdlib `log/slog`, JSON, global (see decisions).
 - Env: `github.com/joho/godotenv` (only in `main`).
+- pdf-parser client (`internal/pdfparser`): stdlib `net/http` only, no new dependency.
 - Tests: stdlib `testing`; `pgxmock/v5` (`v5.2.0`) for cheap unit tests; real Postgres for integration tests.
 - Owner develops on **Windows without CGO**. Some tooling runs in a Linux shell without C headers: keep `CGO_ENABLED=0` as default (see Makefile).
 
@@ -125,10 +127,18 @@ Layers: **delivery (telegram) → service → repo**. A layer knows the layer be
 | NetAcad "nothing today" | button «Сегодня ничего» writes nothing to the DB, only answers (and is offered in check-ins, not in `/net`) | it is an end-of-day confession, not data |
 | NetAcad reset | `/netreset` shows `nrst:<unix>` / `nrstx:<unix>` buttons; the confirm is valid for 10 minutes (`resetTTL`), then `❌ кнопка устарела …`; one transaction deletes labs, modules and goal; `net_checkins` is kept | stateless: an old button cannot wipe a goal created later |
 | NetAcad dates | goal and check-in dates are `DATE` (Almaty calendar days); in Go a `time.Time` at 00:00 UTC, never `.In(loc)` | exact day arithmetic, no DST questions; timestamps stay UTC |
+| PDF parsing | separate service `pdf-parser` (own repo), not code inside the bot; chosen over finishing the old File-managment-system | OCR needs poppler + Tesseract, which would break the static distroless image; the old project had no cache and no PDF reading |
+| pdf-parser stack | `ledongthuc/pdf` for the text layer (pdfcpu rejected: no readable text), SQLite cache (`modernc.org/sqlite`, no CGO) keyed by SHA-256, OCR in the first stage | owner's choices, 2026-11-10 |
+| PDF import trigger | a PDF (MIME `application/pdf` or `.pdf` name) with a **one-line** caption that is not a command; a multi-line caption is still the Teams text import; no caption still attaches to the latest draft | keeps both old paths unchanged; Teams text is always multi-line |
+| PDF import caption | `Предмет` or `Предмет \| Название`; without a title the first line of the file with ≥3 letters (not the deadline line) is used and the draft says so | the subject is never in the file in a reliable form |
+| PDF deadline | only after an explicit keyword (Teams line, `Срок сдачи`, `Дедлайн`, `Deadline`, `Due`, `Submit by` …); first match wins, other different deadlines → warning in the draft; no year → current year, no time → 23:59 | a PDF has many dates; guessing would create wrong tasks |
+| PDF import switch | env `PDF_PARSER_URL` + `PDF_PARSER_TOKEN` (token required when URL is set); empty URL = feature off, everything else unchanged | the bot must run without the second service |
+| PDF file flow | `getFile` → download stream → `POST /v1/extract` stream; nothing on disk; only `file_id` stored; files over 20 MB refused before download | no file storage on the bot's host; Telegram's bot download limit |
+| PDF errors | parser error codes → `domain.ErrPDFTooLarge/TooManyPages/Encrypted/Malformed` (owner-facing reply, logged as `pdf_rejected`) or `ErrPDFUnavailable` (logged as error); every reply suggests the Teams text as a fallback | the owner always has a working path |
 
 ---
 
-## 6. Current state (2026-11-06)
+## 6. Current state (2026-11-10)
 
 **Done (stage 1, v1):** config (+`LoadPort`), JSON slog logger, domain; migrations embedded via `migrations.FS` and applied at startup (`postgres.Migrate`, goose + advisory lock); repository (tasks + reminders, `ClaimDue` lease with `FOR UPDATE OF r SKIP LOCKED`) with pgxmock unit tests and an integration test; service (`PlanReminders` with d2/d1/dday + up to 6 nags, task service with add/list/done/snooze/snooze-until-tomorrow); Telegram delivery (`/start`, `/help`, `/add`, `/list`, `/done`, `/snooze`, inline buttons, owner-only filter, rate-limited notifier, one log line per command/callback); scheduler (ticker + worker pool, at-least-once, graceful shutdown); wiring in `main` with `errgroup`; `GET /healthz` + `bot -healthcheck`; distroless Dockerfile; docker-compose (`db`, `bot` under profile `app`); GitHub Actions CI; README (English, CI badge).
 
@@ -136,7 +146,9 @@ Layers: **delivery (telegram) → service → repo**. A layer knows the layer be
 
 **Done (stage 2, NetAcad tracker; commits bd39b42, 9c134e8, 59fd4f1, 22d820b, 981b902):** migration 00004 (`net_goal`, `net_modules`, `net_labs`, `net_checkins`; `netacad_goals` dropped); repo (`netacad.go`, `checkins.go`: goal upsert that keeps the start day, `SetModules` with `done_at` rules, labs, `ResetNet`, `ClaimCheckin`/`MarkCheckinSent`); service (`ComputeNet` pure plan/debt math, `service.Net` use cases, `BuildCheckin`); Telegram (`/netgoal`, `/mod`, `/lab`, `/labdone`, `/net`, `/netreset`, status buttons `net:<module>:closed|read|skim|none`, reset buttons `nrst:<unix>` / `nrstx:<unix>`, summary and check-in texts); scheduler `Checkins` loop; config `NetNoonHour=12`, `NetEveningHour=21`; wiring in `main`.
 
-**Not done:** README screenshot (placeholder comment; owner adds `docs/screenshot.png`), LICENSE (owner to choose), deploy (stage 4), NetAcad progress from a screenshot, Teams e-mail import over IMAP (next import step), parsing microservice (stage 3).
+**Done (stage 3, PDF import; commit e996ed5 + docs):** `internal/pdfparser` client (`Text(ctx, io.Reader)`, error-code mapping, 200 s timeout, 8 MB response cap); config `PDF_PARSER_URL` / `PDF_PARSER_TOKEN`; `telegram.PDFReader` interface, `pdfimport.go` (`parsePDFCaption`, `parsePDF`, `scanDeadlines`, `parseDueDate`, `cmdImportPDF`, `tgFiles` download with the URL stripped from errors); new `telegram.New` signature `New(token, ownerID, svc, net, pdf, loc, clock)`; `/help` mentions PDF import only when it is on; log `cmd=pdf`, `result=pdf_rejected`.
+
+**Not done:** README screenshot (placeholder comment; owner adds `docs/screenshot.png`), LICENSE (owner to choose), deploy (stage 4), NetAcad progress from a screenshot, Teams e-mail import over IMAP (next import step), screenshots of assignments (stage 3, second part), pdf-parser in this repo's compose, a live Telegram test of the PDF import, publishing the pdf-parser repository.
 
 ### Structure
 ```
@@ -145,14 +157,15 @@ deadline-bot/
 ├── AGENTS/AGENTS.md
 ├── cmd/bot/main.go
 ├── internal/
-│   ├── config/              config.go, config_test.go
+│   ├── config/              config.go, config_test.go, pdfparser_test.go
 │   ├── delivery/
 │   │   ├── health/          health.go, check.go, health_test.go, check_test.go
-│   │   └── telegram/        bot.go, notifier.go, parse.go, import.go, drafts.go, netacad.go, netparse.go,
-│   │                        bot_test.go, log_test.go, notifier_test.go, parse_test.go, import_test.go,
+│   │   └── telegram/        bot.go, notifier.go, parse.go, import.go, drafts.go, pdfimport.go, netacad.go, netparse.go,
+│   │                        bot_test.go, log_test.go, notifier_test.go, parse_test.go, import_test.go, pdfimport_test.go,
 │   │                        netacad_test.go, netnotify_test.go, netparse_test.go, networding_test.go
-│   ├── domain/              errors.go, reminder.go, task.go, netacad.go
+│   ├── domain/              errors.go, reminder.go, task.go, netacad.go, pdf.go
 │   ├── logger/              slogger.go
+│   ├── pdfparser/           client.go, client_test.go
 │   ├── repository/postgres/
 │   │     migrate.go, pool.go, repo.go, tasks.go, reminders.go, netacad.go, checkins.go,
 │   │     *_test.go, repo_integration_test.go, netacad_integration_test.go (tag: integration)
@@ -171,6 +184,8 @@ deadline-bot/
 
 Required env: `TELEGRAM_BOT_TOKEN`, `OWNER_CHAT_ID` (int64), `DATABASE_URL`.
 Optional: `LOG_LEVEL` (default `info`), `PORT` (default `8080`, `1..65535`; HTTP port of `/healthz` — the only exception to the 4-var rule, see decision log).
+Optional pair for PDF import: `PDF_PARSER_URL` (`http(s)://host[:port]`, no credentials / query / fragment, trailing `/` trimmed; empty = off) and `PDF_PARSER_TOKEN` (required when the URL is set). Config errors never include either value.
+Constants in `delivery/telegram`: `maxTelegramFile` (20 MB), `downloadTimeout` (2 min); in `pdfparser`: `Timeout` (200 s), `maxResponse` (8 MB).
 `bot -healthcheck` reads only `PORT` (no `.env`, no secrets), GETs `http://127.0.0.1:$PORT/healthz`, exits 0 on 200 and 1 otherwise.
 Constants in `config`: timezone `Asia/Almaty`, `ReminderHour=12`, `Tick=1m`, `Workers=3`, `NetNoonHour=12`, `NetEveningHour=21` (NetAcad check-in hours). The check-in window (3h) is `checkinMaxLate` in `scheduler`; the reset-button TTL (10 min) is `resetTTL` in `delivery/telegram`.
 Import `_ "time/tzdata"` in `main` so `LoadLocation` works in minimal Docker images.
@@ -311,7 +326,7 @@ DoD: `/add`, `/list`, `/done` work locally; a test reminder with a deadline a fe
 
 - **Stage 2 — NetAcad: DONE** (modules with statuses, labs, computed debt, 21:00 check-ins and 12:00 overdue nags). Left for later: progress from a screenshot; resetting a module / deleting a lab if it turns out to be needed.
 - **Next import step — Teams e-mail:** the owner forwards Teams notification e-mails from the university Outlook to Gmail; the bot reads Gmail over IMAP (app password), runs the same parser and sends the same draft. Dedup by `Message-ID`. Not started.
-- **Stage 3 — parser microservice:** separate service on hosting, worker pool over files; AI via API only if needed (free-tier limits — check current terms); regex/manual dates first.
+- **Stage 3 — parser microservice: PDF DONE** (`pdf-parser` repo + PDF import in the bot). Left: screenshots of assignments (pdf-parser would accept PNG/JPEG and go straight to OCR), one compose setup for the bot and the parser, a live test on real assignment PDFs and Russian/Kazakh scans.
 - **Stage 4 — deploy:** one Docker image + env. A candidate free setup discussed: always-free small VM + free serverless Postgres. Free-tier terms change: verify before relying on them. Long-polling bots need an always-on process; sleeping free tiers break them.
 
 ---
@@ -319,6 +334,7 @@ DoD: `/add`, `/list`, `/done` work locally; a test reminder with a deadline a fe
 ## 12. Testing strategy
 
 - Unit tests (stdlib + small fakes): config, planner, service, parsers (incl. `ParseImport` on real Teams texts), import/draft flow, scheduler, NetAcad (`ComputeNet` table tests, parsers, texts, check-in loop).
+- PDF import: `parseDueDate` / `parsePDF` / `parsePDFCaption` table tests, the bot flow with `fakePDF` + `fakeFiles` (in `pdfimport_test.go`; the helper is `docMessage`, because `pdfMessage` already exists in `import_test.go`), and the client against `httptest`. No test needs a running pdf-parser.
 - NetAcad integration test (`netacad_integration_test.go`) refuses to run (skips) if `net_goal`, `net_modules` or `net_labs` already hold rows.
 - `pgxmock/v5` tests only for cheap repo concerns: **error mapping** (`errors.Is(err, domain.ErrNotFound)`), behavior on DB errors (error wrapped and NOT `ErrNotFound`), FK violation (`&pgconn.PgError{Code: "23503"}`).
 - **Real Postgres** (tag `integration`, `TEST_DATABASE_URL`) for anything where SQL behavior matters, especially `ClaimDue` (second claim must not return the same reminder).
@@ -344,6 +360,9 @@ DoD: `/add`, `/list`, `/done` work locally; a test reminder with a deadline a fe
 12. `details` is stored by the import but not shown anywhere yet (reminders, `/list`).
 13. NetAcad: a mistyped lab cannot be deleted (only closed with `/labdone`); a module cannot be reset to "not started" (set `прошёлся` instead). Both are deliberate for now.
 14. NetAcad: status buttons on an old check-in stay active until one of them is pressed and still set their module, so an old `Прошёлся` can downgrade a module closed later (and clear its `done_at`); `Сегодня ничего` stores nothing and, like any status button, removes the buttons from its message.
+15. PDF import: with the feature off, a PDF with a one-line caption goes to the Teams text import and gets its "не нашёл строку со сроком" hint, which does not mention PDF import. Acceptable while the feature is optional.
+16. PDF import: an auto-title can be a university header ("Kazakh-British Technical University"); the draft warns and the caption `Предмет | Название` overrides it. Tune the rule on real files if it misfires often.
+17. PDF import: the bot in `docker compose --profile app` cannot reach pdf-parser (`localhost` is the container itself; no shared network). Not set up yet.
 
 ---
 
