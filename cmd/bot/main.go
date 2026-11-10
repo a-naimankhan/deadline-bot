@@ -18,6 +18,7 @@ import (
 	"deadline-bot/internal/delivery/health"
 	"deadline-bot/internal/delivery/telegram"
 	"deadline-bot/internal/logger"
+	"deadline-bot/internal/pdfparser"
 	"deadline-bot/internal/repository/postgres"
 	"deadline-bot/internal/scheduler"
 	"deadline-bot/internal/service"
@@ -116,7 +117,15 @@ func run() error {
 
 	netSvc := service.NewNet(repo, cfg.Location, time.Now)
 
-	bot, err := telegram.New(cfg.TelegramToken, cfg.OwnerChatID, svc, netSvc, cfg.Location, time.Now)
+	// pdfReader остаётся nil-интерфейсом, если адрес pdf-parser не задан: импорт из PDF выключен,
+	// остальное работает как раньше.
+	var pdfReader telegram.PDFReader
+	if cfg.PDFParserURL != "" {
+		pdfReader = pdfparser.New(cfg.PDFParserURL, cfg.PDFParserToken)
+	}
+	log.Info("pdf import", "enabled", pdfReader != nil)
+
+	bot, err := telegram.New(cfg.TelegramToken, cfg.OwnerChatID, svc, netSvc, pdfReader, cfg.Location, time.Now)
 	if err != nil {
 		return fmt.Errorf("init bot: %w", err)
 	}

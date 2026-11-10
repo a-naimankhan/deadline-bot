@@ -419,7 +419,7 @@ One line each; the full log is in [AGENTS/AGENTS.md](AGENTS/AGENTS.md) (section 
 - `/add` sets subject, title and deadline only; `details` is filled only by the Teams import and is not shown in reminders yet.
 - The import understands the Russian Teams interface only (`Срок заканчивается …`).
 - Import drafts are lost on restart.
-- A PDF is not parsed; the deadline always comes from the pasted text.
+- A PDF is parsed only when `PDF_PARSER_URL` points to the companion pdf-parser service: send the PDF with the subject as its caption (`ФБИС` or `ФБИС | Lab 3`) and the bot builds a draft from the deadline found in the file. Without that service the deadline always comes from the pasted text.
 - Duplicates are possible in rare failure cases (at-least-once).
 - `/snooze` on an already done task is accepted, but the reminder never fires.
 - Not deployed yet; it runs locally or in Docker.

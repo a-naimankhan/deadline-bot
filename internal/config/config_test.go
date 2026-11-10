@@ -171,7 +171,7 @@ func TestLoad(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			keys := []string{"TELEGRAM_BOT_TOKEN", "OWNER_CHAT_ID", "DATABASE_URL", "LOG_LEVEL", "PORT"}
+			keys := []string{"TELEGRAM_BOT_TOKEN", "OWNER_CHAT_ID", "DATABASE_URL", "LOG_LEVEL", "PORT", "PDF_PARSER_URL", "PDF_PARSER_TOKEN"}
 			originalValues := make(map[string]string)
 			originalExisted := make(map[string]bool)
 

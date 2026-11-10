@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
 	"time"
 
@@ -54,11 +55,14 @@ type Bot struct {
 	clock   func() time.Time
 	log     *slog.Logger
 	drafts  draftStore
+	pdf     PDFReader  // nil — импорт задания из PDF выключен
+	files   fileSource // скачивание файлов Telegram; нужен только вместе с pdf
 }
 
 // New создаёт бота. bot.New ходит в Telegram (getMe), поэтому неверный токен — ошибка здесь.
-func New(token string, ownerID int64, svc TaskService, net NetService, loc *time.Location, clock func() time.Time) (*Bot, error) {
-	b := &Bot{svc: svc, net: net, ownerID: ownerID, loc: loc, clock: clock, log: logger.Get()}
+// pdf == nil (именно nil-интерфейс) выключает импорт задания из PDF.
+func New(token string, ownerID int64, svc TaskService, net NetService, pdf PDFReader, loc *time.Location, clock func() time.Time) (*Bot, error) {
+	b := &Bot{svc: svc, net: net, pdf: pdf, ownerID: ownerID, loc: loc, clock: clock, log: logger.Get()}
 	tg, err := bot.New(token,
 		bot.WithDefaultHandler(func(ctx context.Context, _ *bot.Bot, u *models.Update) { b.handle(ctx, u) }),
 		bot.WithErrorsHandler(func(err error) { b.log.Error("telegram", "err", err) }),
@@ -67,6 +71,7 @@ func New(token string, ownerID int64, svc TaskService, net NetService, loc *time
 		return nil, fmt.Errorf("init telegram bot: %w", err)
 	}
 	b.tg, b.api = tg, tg
+	b.files = tgFiles{tg: tg, http: &http.Client{Timeout: downloadTimeout}}
 	return b, nil
 }
 
@@ -129,6 +134,9 @@ func (b *Bot) handleMessage(ctx context.Context, m *models.Message) {
 	switch cmd {
 	case "/start", "/help":
 		reply = helpText
+		if b.pdf != nil {
+			reply += pdfHelpText
+		}
 	case "/add":
 		reply, id, err = b.cmdAdd(ctx, args)
 	case "/list":
@@ -151,6 +159,9 @@ func (b *Bot) handleMessage(ctx context.Context, m *models.Message) {
 		reply, markup = b.cmdNetReset()
 	default:
 		switch {
+		case b.isPDFImport(m, cmd):
+			cmd = "pdf"
+			reply, markup, id, err = b.cmdImportPDF(ctx, m.Chat.ID, m.Document, m.Caption)
 		case text != "" && !strings.HasPrefix(cmd, "/"):
 			cmd = "import" // сам текст в лог не пишем
 			reply, markup, id, err = b.cmdImport(ctx, text, fileID)
@@ -210,8 +221,12 @@ func (b *Bot) cmdImport(ctx context.Context, text, fileID string) (string, model
 func (b *Bot) cmdAttach(fileID string) (string, models.ReplyMarkup, int64, error) {
 	in, id, ok := b.drafts.attachLatest(fileID, b.clock())
 	if !ok {
-		return "", nil, 0, invalid("не к чему прикрепить файл. Пришли PDF с текстом задания в подписи " +
-			"или сначала текст задания, а потом PDF")
+		msg := "не к чему прикрепить файл. Пришли PDF с текстом задания в подписи " +
+			"или сначала текст задания, а потом PDF"
+		if b.pdf != nil {
+			msg += ". Или " + pdfUsage + " — срок найду в файле"
+		}
+		return "", nil, 0, invalid(msg)
 	}
 	return "📎 Прикрепил к черновику.\n\n" + b.draftText(in, nil), draftKeyboard(id), id, nil
 }
@@ -513,6 +528,8 @@ func (b *Bot) logResult(msg, key, name, idName string, id int64, start time.Time
 		b.log.Info(msg, append(attrs, "result", "not_found")...)
 	case errors.Is(err, domain.ErrNoGoal):
 		b.log.Info(msg, append(attrs, "result", "no_goal")...)
+	case pdfRejected(err):
+		b.log.Info(msg, append(attrs, "result", "pdf_rejected", "reason", err.Error())...)
 	default:
 		b.log.Error(msg, append(attrs, "result", "error", "err", err)...)
 	}
@@ -522,7 +539,7 @@ func (b *Bot) logResult(msg, key, name, idName string, id int64, start time.Time
 // у импорта это номер черновика, у NetAcad — модуль, лаба и т.п., а не задача.
 func idKeyFor(name string) string {
 	switch name {
-	case "import", "attach", actionImportCancel: // "import" = и команда, и actionImport
+	case "import", "attach", "pdf", actionImportCancel: // "import" = и команда, и actionImport
 		return "draft_id"
 	case "/lab", "/labdone":
 		return "lab_id"
@@ -551,6 +568,16 @@ func (b *Bot) errorText(err error, id int64) string {
 		return "Цели NetAcad нет. Задай: /netgoal 28 15.12"
 	case errors.As(err, &lnf):
 		return fmt.Sprintf("Лабы #%d нет или она уже сделана.", lnf.id)
+	case errors.Is(err, domain.ErrPDFTooLarge):
+		return "❌ PDF слишком большой для разбора. " + pdfFallback
+	case errors.Is(err, domain.ErrPDFTooManyPages):
+		return "❌ В PDF слишком много страниц для разбора. " + pdfFallback
+	case errors.Is(err, domain.ErrPDFEncrypted):
+		return "❌ PDF защищён паролем — прочитать не могу. " + pdfFallback
+	case errors.Is(err, domain.ErrPDFMalformed):
+		return "❌ Файл повреждён или это не PDF. " + pdfFallback
+	case errors.Is(err, domain.ErrPDFUnavailable):
+		return "Не получилось прочитать PDF: сервис разбора сейчас недоступен. Попробуй позже. " + pdfFallback
 	case errors.Is(err, domain.ErrInvalidInput):
 		return "❌ Проверь данные. " + helpText
 	case errors.Is(err, domain.ErrNotFound):
@@ -558,6 +585,18 @@ func (b *Bot) errorText(err error, id int64) string {
 	default:
 		return "Что-то сломалось, попробуй позже."
 	}
+}
+
+// pdfFallback — что делать, если PDF разобрать не вышло: старый путь через текст из Teams работает всегда.
+const pdfFallback = "Можно прислать текст задания из Teams, а файл — следом."
+
+// pdfHelpText дописывается к /help, когда импорт из PDF включён.
+const pdfHelpText = "\nИли PDF с подписью-предметом («ФБИС» или «ФБИС | Лаба 3») — срок найду в файле."
+
+// pdfRejected — pdf-parser отказал из-за самого файла: штатный исход, не сбой.
+func pdfRejected(err error) bool {
+	return errors.Is(err, domain.ErrPDFTooLarge) || errors.Is(err, domain.ErrPDFTooManyPages) ||
+		errors.Is(err, domain.ErrPDFEncrypted) || errors.Is(err, domain.ErrPDFMalformed)
 }
 
 // fmtTime показывает время по Алматы: «23.10 (пт) 23:59».
